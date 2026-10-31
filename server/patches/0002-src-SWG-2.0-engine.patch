@@ -1,0 +1,275 @@
+diff --git a/engine/server/application/LoginServer/src/shared/LoginServer.cpp b/engine/server/application/LoginServer/src/shared/LoginServer.cpp
+index bd053af2..2b997cd4 100755
+--- a/engine/server/application/LoginServer/src/shared/LoginServer.cpp
++++ b/engine/server/application/LoginServer/src/shared/LoginServer.cpp
+@@ -55,6 +55,7 @@
+ #include "serverNetworkMessages/ValidateAccountReplyMessage.h"
+ #include "serverUtility/AdminAccountManager.h"
+ #include "sharedFoundation/ApplicationVersion.h"
++#include "sharedFoundation/ConfigFile.h"
+ #include "sharedFoundation/Clock.h"
+ #include "sharedFoundation/Os.h"
+ #include "sharedGame/PlatformFeatureBits.h"
+@@ -1427,7 +1428,27 @@ void LoginServer::sendClusterStatus(ClientConnection &conn) const {
+             } else {
+                 item.m_connectionServerAddress = connServer.clientServiceAddress;
+             }
+-            if (clientIsPrivate) {
++            bool fromOutside = false;   // x64 (24 Oct 2026): from outside - set below
++            // --- optional public access (server behind NAT) -----------------------------------------
++            // Players outside this machine's private network are told the public address from
++            // [LoginServer] externalClientAddress. Clients on the same network as the connection
++            // server (the host PC, over the VirtualBox host-only network) keep the local address.
++            // With the key unset nothing changes.
++            {
++                const char *const externalClientAddress = ConfigFile::getKeyString("LoginServer", "externalClientAddress", "");
++                if (externalClientAddress && externalClientAddress[0]) {
++                    const std::string &clientIp = conn.getRemoteAddress();
++                    const std::string &localAddress = connServer.clientServiceAddress;
++                    const std::string::size_type lastDot = localAddress.rfind('.');
++                    const bool sameNetwork = (lastDot != std::string::npos) && (clientIp.compare(0, lastDot + 1, localAddress, 0, lastDot + 1) == 0);
++                    if (!sameNetwork) {
++                        item.m_connectionServerAddress = externalClientAddress;
++                        fromOutside = true;   // x64 (24 Oct 2026): from outside only the public port is forwarded
++                    }
++                    REPORT_LOG(true, ("Login: client %s was given connection server address %s\n", clientIp.c_str(), item.m_connectionServerAddress.c_str()));
++                }
++            }
++            if (clientIsPrivate && !fromOutside) {
+                 item.m_connectionServerPort = connServer.clientServicePortPrivate;
+             } else {
+                 item.m_connectionServerPort = connServer.clientServicePortPublic;
+diff --git a/engine/server/library/serverGame/src/shared/command/ServerCommandTable.cpp b/engine/server/library/serverGame/src/shared/command/ServerCommandTable.cpp
+index b5f1e77b..50e71024 100755
+--- a/engine/server/library/serverGame/src/shared/command/ServerCommandTable.cpp
++++ b/engine/server/library/serverGame/src/shared/command/ServerCommandTable.cpp
+@@ -65,6 +65,10 @@ void ServerCommandTable::load()
+ 	}
+ 	else
+ 	{
++		// atmospheric flight (Claude, 21 Oct 2026): ship commands (booster, countermeasures, ...) work over planets too.
++		// The space tables load first and the ground tables after them, so a command both define keeps its ground behaviour.
++		getCommandTableListFromDataTable("datatables/command/command_tables_shared_space.iff", commandTablesToLoad);
++		getCommandTableListFromDataTable("datatables/command/command_tables_server_space.iff", commandTablesToLoad);
+ 		getCommandTableListFromDataTable("datatables/command/command_tables_shared_ground.iff", commandTablesToLoad);
+ 		getCommandTableListFromDataTable("datatables/command/command_tables_server_ground.iff", commandTablesToLoad);
+ 	}
+diff --git a/engine/server/library/serverGame/src/shared/core/ObserveTracker.cpp b/engine/server/library/serverGame/src/shared/core/ObserveTracker.cpp
+index 95bc6594..e2c7bc6e 100755
+--- a/engine/server/library/serverGame/src/shared/core/ObserveTracker.cpp
++++ b/engine/server/library/serverGame/src/shared/core/ObserveTracker.cpp
+@@ -656,6 +656,12 @@ bool ObserveTrackerNamespace::observe(Client &client, ServerObject &obj, std::se
+ 	{
+ 		// If client is still observing obj, remove any pending unobserve callback for it
+ 		removeUnobserveCallback(&client, obj);
++
++		// x64 atmospheric flight (Claude, 23 Oct 2026): a ship already watched from the datapad and now standing on a planet
++		// with no pilot - its owner's game must get its moves too
++		ShipObject const * const watchedShip = obj.asShipObject();
++		if (watchedShip && !ServerWorld::isSpaceScene() && watchedShip->isInWorld() && watchedShip->getPilot() == nullptr && !watchedShip->isAlwaysStationary())
++			ShipClientUpdateTracker::queueForUpdate(client, *watchedShip);
+ 	}
+ 	else
+ 	{
+@@ -670,7 +676,7 @@ bool ObserveTrackerNamespace::observe(Client &client, ServerObject &obj, std::se
+ 
+ 		// If we're observing a ship that we're not controlling, we need to start receiving updates for it if it's capable of moving
+ 		ShipObject const * const ship = obj.asShipObject();
+-		if (ship && !ship->isAlwaysStationary() && obj.getClient() != &client)
++		if (ship && !ship->isAlwaysStationary() && (obj.getClient() != &client || (!ServerWorld::isSpaceScene() && ship->getPilot() == nullptr)))   // x64 atmospheric flight: a ship standing on a planet too
+ 			ShipClientUpdateTracker::queueForUpdate(client, *ship);
+ 
+ 		// If the client was not previously observing obj, set things in motion
+diff --git a/engine/server/library/serverGame/src/shared/core/ServerWorld.cpp b/engine/server/library/serverGame/src/shared/core/ServerWorld.cpp
+index 0a45f4a7..91288385 100755
+--- a/engine/server/library/serverGame/src/shared/core/ServerWorld.cpp
++++ b/engine/server/library/serverGame/src/shared/core/ServerWorld.cpp
+@@ -364,7 +364,39 @@ void ServerWorldNamespace::issueCollisionFarWarpWarning(Object const &object, Ve
+ 
+ bool isRelevantToTriggerVolumes(Object const &object)
+ {
+-	return object.getObjectTemplate()->getId() == ServerCreatureObjectTemplate::ServerCreatureObjectTemplate_tag;
++	if (object.getObjectTemplate()->getId() == ServerCreatureObjectTemplate::ServerCreatureObjectTemplate_tag)
++		return true;
++
++	// atmospheric flight (Claude, 22 Oct 2026): a player's ship flying over a planet takes the pilot's place - it enters
++	// the network update volumes of buildings, bridges and other server objects, so they are sent to the pilot while
++	// flying (only creatures did, so anything not seen at take-off never loaded until the ship landed)
++	if (!ServerWorld::isSpaceScene())
++	{
++		ServerObject const * const serverObject = object.asServerObject();
++		ShipObject const * const ship = serverObject ? serverObject->asShipObject() : nullptr;
++		if (ship && ship->isPlayerShip())
++			return true;
++	}
++	return false;
++}
++
++// atmospheric flight (Claude, 22 Oct 2026): for the trigger volume test only, a player ship over a planet counts as
++// being on the ground below it - network update volumes are spheres around buildings, and a ship flying over a town
++// was above them (Theed Palace vanished right after launch and only came back after landing)
++void projectPlayerShipToGround(Object const &object, Vector &start, Vector &end)
++{
++	ServerObject const * const serverObject = object.asServerObject();
++	ShipObject const * const ship = serverObject ? serverObject->asShipObject() : nullptr;
++	if (!ship || !ship->isPlayerShip())
++		return;
++	TerrainObject const * const terrain = TerrainObject::getConstInstance();
++	if (!terrain)
++		return;
++	float height = 0.f;
++	if (terrain->getHeight(start, height) && start.y > height + 10.f)
++		start.y = height + 10.f;
++	if (terrain->getHeight(end, height) && end.y > height + 10.f)
++		end.y = height + 10.f;
+ }
+ 
+ // ----------------------------------------------------------------------
+@@ -2255,6 +2287,12 @@ void ServerWorld::triggerMovingObjects(ServerObject &movingObject, Vector const
+ 	}
+ 	else
+ 	{
++		Vector groundStart(start);
++		Vector groundEnd(end);
++		projectPlayerShipToGround(movingObject, groundStart, groundEnd);
++		Vector const &start = groundStart;   // (shadows the parameters for the ground case)
++		Vector const &end = groundEnd;
++
+ 		float const distanceTravelledSquared = end.magnitudeBetweenSquared(start);
+ 		float const extentSphereRadius = movingObject.getSphereExtent().getRadius();
+ 
+diff --git a/engine/server/library/serverGame/src/shared/object/ServerObject.cpp b/engine/server/library/serverGame/src/shared/object/ServerObject.cpp
+index 28d56891..e0811377 100755
+--- a/engine/server/library/serverGame/src/shared/object/ServerObject.cpp
++++ b/engine/server/library/serverGame/src/shared/object/ServerObject.cpp
+@@ -3254,7 +3254,7 @@ void ServerObject::onTriggerExit(ServerObject & object, TriggerVolume & triggerV
+ void ServerObject::onAddedToTriggerVolume(TriggerVolume & triggerVolume)
+ {
+ 	// only CreatureObject should ever be added to a TriggerVolume
+-	WARNING(true, ("ServerObject (%s) being added to TriggerVolume (%s) owned by (%s)",
++	WARNING(!asShipObject(), ("ServerObject (%s) being added to TriggerVolume (%s) owned by (%s)",
+ 		getDebugInformation().c_str(),
+ 		triggerVolume.getName().c_str(),
+ 		triggerVolume.getOwner().getDebugInformation().c_str()));
+@@ -3268,7 +3268,7 @@ void ServerObject::onRemovedFromTriggerVolume(TriggerVolume & triggerVolume)
+ 	// function can be called from the TriggerVolume's dtor
+ 
+ 	// only CreatureObject should ever be added to a TriggerVolume
+-	WARNING(true, ("ServerObject (%s) being removed from TriggerVolume (%s) owned by (%s)",
++	WARNING(!asShipObject(), ("ServerObject (%s) being removed from TriggerVolume (%s) owned by (%s)",
+ 		getDebugInformation().c_str(),
+ 		triggerVolume.getName().c_str(),
+ 		triggerVolume.getOwner().getDebugInformation().c_str()));
+diff --git a/engine/server/library/serverGame/src/shared/object/ShipObject.cpp b/engine/server/library/serverGame/src/shared/object/ShipObject.cpp
+index 548f1023..2b68a7b9 100755
+--- a/engine/server/library/serverGame/src/shared/object/ShipObject.cpp
++++ b/engine/server/library/serverGame/src/shared/object/ShipObject.cpp
+@@ -573,6 +573,11 @@ bool ShipObject::isVisibleOnClient(Client const &client) const
+ 	if (client.isGod() || !isInWorld() || ServerWorld::isSpaceScene())
+ 		return true;
+ 
++	// atmospheric flight (Claude, 23 Oct 2026): a ship out over a planet - flying, or standing on the ground after being
++	// called - is seen by everyone near it, like any other vehicle
++	if (getObjVars().hasItem("atmo.flying") || getObjVars().hasItem("atmo.parked"))
++		return true;
++
+ 	for (ServerObject const *o = client.getCharacterObject(); o; o = safe_cast<ServerObject const *>(ContainerInterface::getContainedByObject(*o)))
+ 		if (o == this)
+ 			return true;
+diff --git a/engine/server/library/serverGame/src/shared/space/ShipClientUpdateTracker.cpp b/engine/server/library/serverGame/src/shared/space/ShipClientUpdateTracker.cpp
+index cec5525b..f822c611 100755
+--- a/engine/server/library/serverGame/src/shared/space/ShipClientUpdateTracker.cpp
++++ b/engine/server/library/serverGame/src/shared/space/ShipClientUpdateTracker.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "serverGame/Client.h"
+ #include "serverGame/ConfigServerGame.h"
++#include "serverGame/ServerWorld.h"
+ #include "serverGame/ConnectionServerConnection.h"
+ #include "serverGame/ContainerInterface.h"
+ #include "serverGame/CreatureObject.h"
+@@ -36,6 +37,13 @@
+ 
+ namespace ShipClientUpdateTrackerNamespace
+ {
++	// atmospheric flight (Claude, 23 Oct 2026): over a planet a ship nobody is piloting (called down to stand on the
++	// ground, or left hanging in the air) is moved by the server, so everyone near it gets its moves - its owner too
++	bool x64ParkedOverPlanet(ShipObject const & ship)
++	{
++		return !ServerWorld::isSpaceScene() && ship.isInWorld() && ship.getPilot() == nullptr;
++	}
++
+ 
+ 	// ----------------------------------------------------------------------
+ 
+@@ -190,7 +198,7 @@ void ShipClientUpdateTracker::update(float elapsedTime) // static
+ 			ShipObject * const ship = top->getShip();
+ 
+ 			if (   ship
+-			    && (client != ship->getClient() || ship->hasCondition(static_cast<int>(TangibleObject::C_docking)))
++			    && (client != ship->getClient() || ship->hasCondition(static_cast<int>(TangibleObject::C_docking)) || ShipClientUpdateTrackerNamespace::x64ParkedOverPlanet(*ship))
+ 			    && ship->isInWorld()
+ 			    && ObserveTracker::isObserving(*client, *ship))
+ 			{
+@@ -288,9 +296,10 @@ void ShipClientUpdateTracker::update(float elapsedTime) // static
+ 			Archive::put(bs, static_cast<unsigned short>(5/*sutmMemberCount*/));
+ 			Archive::put(bs, s_sutmname.getCrc());
+ 			Archive::put(bs, ship->getShipId());
+-			PackedTransform const packedTransform(controller->getTransform());
++			bool const parked = ShipClientUpdateTrackerNamespace::x64ParkedOverPlanet(*ship);   // where it really is, standing still
++			PackedTransform const packedTransform(parked ? ship->getTransform_o2p() : controller->getTransform());
+ 			Archive::put(bs, packedTransform);
+-			PackedVelocity const packedVelocity(controller->getVelocity());
++			PackedVelocity const packedVelocity(parked ? Vector::zero : controller->getVelocity());
+ 			Archive::put(bs, packedVelocity);
+ 			PackedRotationRate const packedYawRate(controller->getYawRate());
+ 			Archive::put(bs, packedYawRate);
+@@ -310,7 +319,7 @@ void ShipClientUpdateTracker::update(float elapsedTime) // static
+ 
+ void ShipClientUpdateTracker::queueForUpdate(Client &client, ShipObject const &ship) // static
+ {
+-	if (ship.getClient() != &client || ship.hasCondition(static_cast<int>(TangibleObject::C_docking)))
++	if (ship.getClient() != &client || ship.hasCondition(static_cast<int>(TangibleObject::C_docking)) || ShipClientUpdateTrackerNamespace::x64ParkedOverPlanet(ship))
+ 	{
+ 		ClientShipUpdateInfo &updateInfo = s_clientShipUpdateInfoMap[&client];
+ 		std::pair<std::set<NetworkId>::iterator, bool> result = updateInfo.queuedShipIds.insert(ship.getNetworkId());
+diff --git a/engine/server/library/serverScript/src/shared/ScriptMethodsHyperspace.cpp b/engine/server/library/serverScript/src/shared/ScriptMethodsHyperspace.cpp
+index 784a2717..1f000bbb 100755
+--- a/engine/server/library/serverScript/src/shared/ScriptMethodsHyperspace.cpp
++++ b/engine/server/library/serverScript/src/shared/ScriptMethodsHyperspace.cpp
+@@ -48,6 +48,7 @@ namespace ScriptMethodsHyperspaceNamespace
+ 	void       JNICALL hyperspacePrepareShipOnClient(JNIEnv *env, jobject self, jlong player, jstring jhyperspacePoint);
+ 	void       JNICALL hyperspaceRestoreShipOnClientFromAbortedHyperspace(JNIEnv *env, jobject self, jlong player);
+ 	jstring    JNICALL getSceneForHyperspacePoint(JNIEnv *env, jobject self, jstring hyperspacePoint);
++	jboolean   JNICALL isSceneEnabledForCluster(JNIEnv *env, jobject self, jstring jsceneName);
+ }
+ 
+ void ScriptMethodsHyperspaceNamespace::sendUnlockPlayerShipInputOnClient(ShipObject * const shipObject)
+@@ -83,6 +84,7 @@ const JNINativeMethod NATIVES[] = {
+ 	JF("_hyperspacePrepareShipOnClient",                "(JLjava/lang/String;)V", hyperspacePrepareShipOnClient),
+ 	JF("_hyperspaceRestoreShipOnClientFromAbortedHyperspace","(J)V", hyperspaceRestoreShipOnClientFromAbortedHyperspace),
+ 	JF("getSceneForHyperspacePoint",                   "(Ljava/lang/String;)Ljava/lang/String;", getSceneForHyperspacePoint),
++	JF("isSceneEnabledForCluster",                     "(Ljava/lang/String;)Z", isSceneEnabledForCluster),
+ };
+ 
+ 	return JavaLibrary::registerNatives(NATIVES, sizeof(NATIVES)/sizeof(NATIVES[0]));
+@@ -532,3 +534,19 @@ jstring JNICALL ScriptMethodsHyperspaceNamespace::getSceneForHyperspacePoint(JNI
+ }
+ 
+ //------------------------------------------------------------------------------------------------
++
++//------------------------------------------------------------------------------------------------
++// x64 atmospheric flight (Claude, 21 Oct 2026): lets a script check that a scene (e.g. a space zone) is one this
++// cluster runs ([CentralServer] startPlanet) before sending a ship there, the same check requestSceneWarp makes later.
++
++jboolean JNICALL ScriptMethodsHyperspaceNamespace::isSceneEnabledForCluster(JNIEnv *env, jobject self, jstring jsceneName)
++{
++	JavaStringParam localSceneName(jsceneName);
++	std::string sceneName;
++	if (!JavaLibrary::convert(localSceneName, sceneName))
++		return JNI_FALSE;
++
++	return GameServer::getInstance().isPlanetEnabledForCluster(sceneName) ? JNI_TRUE : JNI_FALSE;
++}
++
++//------------------------------------------------------------------------------------------------
