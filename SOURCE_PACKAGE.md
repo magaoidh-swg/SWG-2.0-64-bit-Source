@@ -9,3 +9,14 @@ The client bundle requires upstream SWG-Source/client-tools commit `949451032647
 Original ZIP SHA-256: `F607C6B1F283586DBAE6A21462E7B405890DC3C539A4BD43CF0FACD3D6764DBB`.
 
 Original package authorship and third-party rights remain as documented in the source. No additional license is asserted.
+
+## Fixes on top of the package
+
+The original files above stay unchanged. Fixes to the client come as numbered patches in `client/`, to apply in order after `0001`:
+
+```bash
+git am --keep-cr ../client/0001-SWG-2.0-64-bit-client.patch   # or fetch the bundle (branch swg2-x64)
+git am --keep-cr ../client/0002-Keep-packed-windows-in-place-when-the-interface-scale-changes.patch
+```
+
+- `0002`: the experience bar no longer jumps to the middle of the screen when the interface scale changes (issue #1).
