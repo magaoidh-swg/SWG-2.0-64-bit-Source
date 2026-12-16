@@ -1,0 +1,40 @@
+From d74db2c485c0fc0620775f1009ea9395fef6f68b Mon Sep 17 00:00:00 2001
+From: pjmagee <pjmagee@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:30:00 +0000
+Subject: [PATCH] Keep packed windows in place when the interface scale changes
+
+CuiManager::applyUiScale resizes the root page and calls ForcePackChildren,
+which already puts windows that pack to the screen (the experience bar,
+SwgCuiExpMonitorBox) at their place on the new virtual screen. Then
+CuiWorkspace::remapForScreenChange moved every workspace window again,
+reading the new place as if it were still in old-screen units: at 2x the
+bar at the bottom (y 1066 of 1074) was mapped as a mid-screen window of a
+2148-line screen and landed at about y 531, across the middle of the view.
+Its SetLocation also reset the pack info, so the bar stayed there.
+
+Skip windows that pack their location; the pack has already placed them.
+
+Fixes magaoidh-swg/SWG-2.0-64-bit-Source#1
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../clientUserInterface/src/shared/core/CuiWorkspace.cpp    | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/engine/client/library/clientUserInterface/src/shared/core/CuiWorkspace.cpp b/src/engine/client/library/clientUserInterface/src/shared/core/CuiWorkspace.cpp
+index b7cf5ef..d83c922 100644
+--- a/src/engine/client/library/clientUserInterface/src/shared/core/CuiWorkspace.cpp
++++ b/src/engine/client/library/clientUserInterface/src/shared/core/CuiWorkspace.cpp
+@@ -1114,6 +1114,12 @@ void CuiWorkspace::remapForScreenChange (const UISize & oldScreen, const UISize
+ 		if (!mediator)
+ 			continue;
+ 		UIPage & mediatorPage = mediator->getPage ();
++
++		//-- a window that packs to the screen (the experience bar) was already moved by the root page's
++		//-- ForcePackChildren; remapping it again would treat its new place as an old-screen place
++		if (mediatorPage.PackSelfLocation ())
++			continue;
++
+ 		UIRect const rect (mediatorPage.GetLocation (), mediatorPage.GetSize ());
+ 		UIRect const remapped (CuiManager::remapRectForScreenChange (rect, oldScreen, newScreen));
+ 		if (remapped.Size () != rect.Size ())
